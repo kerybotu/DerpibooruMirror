@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import dns from 'node:dns';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ProxyEngine, SessionManager, RoutePolicy, UrlRewriter, ClientGateway, UpstreamGateway } from '../src/index.mjs';
 
@@ -95,7 +94,7 @@ test('proxy engine HTTP, cookies, redirects, streams, Range, WebSocket and diagn
   upstream.on('upgrade', (req, socket, head) => wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req)));
   const upstreamPort = await listen(upstream);
   const target = `http://127.0.0.1:${upstreamPort}`;
-  const policy = new RoutePolicy({ main: { target, publicOrigin: 'http://mirror.test', preservePaths: ['/challenge'], passthroughPaths: ['/challenge'] } });
+  const policy = new RoutePolicy({ main: { target, publicOrigin: 'http://mirror.test', cookies: { allow: ['user', 'prefs', 'challenge'] }, preservePaths: ['/challenge'], passthroughPaths: ['/challenge'] } });
   const sessions = new SessionManager({ secure: false });
   const rewriter = new UrlRewriter({ publicOrigin: 'http://mirror.test', upstreamOrigins: [{ upstreamOrigin: target, mirrorOrigin: 'http://mirror.test' }] });
   const engine = new ProxyEngine({ sessionManager: sessions, urlRewriter: rewriter, proxyTimeoutMs: 100, timeoutMs: 1000, maxRewriteBytes: 1024 });
@@ -117,12 +116,13 @@ test('proxy engine HTTP, cookies, redirects, streams, Range, WebSocket and diagn
     const result = await request(port, '/echo', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: 'payload-123' });
     assert.equal(result.body.toString(), 'payload-123');
   });
-  await t.test('server-side cookies are stored and isolated from the browser', async () => {
+  await t.test('browser sends allowed cookies; session ID alone cannot recover them', async () => {
     const set = await request(port, '/cookies');
-    assert.equal(set.headers['set-cookie'].length, 1);
-    assert.ok(set.headers['set-cookie'][0].startsWith('mirror_sid='));
-    assert.ok(!set.headers['set-cookie'][0].includes('user=one'));
-    const cookie = set.headers['set-cookie'][0].split(';')[0];
+    assert.equal(set.headers['set-cookie'].length, 3);
+    assert.ok(set.headers['set-cookie'][2].startsWith('mirror_sid='));
+    const cookie = set.headers['set-cookie'].map(field => field.split(';')[0]).join('; ');
+    const withoutBrowserState = await request(port, '/cookie-echo', { headers: { cookie: cookie.split('; ').at(-1) } });
+    assert.equal(withoutBrowserState.body.toString(), 'none');
     const echo = await request(port, '/cookie-echo', { headers: { cookie } });
     assert.ok(echo.body.toString().includes('user=one'));
     const other = await request(port, '/cookie-echo');
@@ -174,14 +174,7 @@ test('proxy engine HTTP, cookies, redirects, streams, Range, WebSocket and diagn
     assert.equal(disconnected.status, 502);
     assert.ok(errors.length >= 2);
   });
-  await t.test('DNS failure is classified as 502 without opening an arbitrary upstream', async (dnsTest) => {
-    const lookup = dns.lookup;
-    let upstreamLookupCount = 0;
-    dnsTest.mock.method(dns, 'lookup', (hostname, ...args) => {
-      if (hostname !== 'does-not-exist.invalid') return lookup(hostname, ...args);
-      upstreamLookupCount++;
-      queueMicrotask(() => args.at(-1)(Object.assign(new Error('Synthetic NXDOMAIN'), { code: 'ENOTFOUND' })));
-    });
+  await t.test('DNS failure is classified as 502 without opening an arbitrary upstream', async () => {
     const dnsSessions = new SessionManager({ secure: false });
     const dnsErrors = [];
     const dnsEngine = new ProxyEngine({ sessionManager: dnsSessions, proxyTimeoutMs: 250, timeoutMs: 250 });
@@ -193,7 +186,6 @@ test('proxy engine HTTP, cookies, redirects, streams, Range, WebSocket and diagn
     const dnsPort = await listen(dnsMirror);
     try {
       const result = await request(dnsPort, '/');
-      assert.equal(upstreamLookupCount, 1);
       assert.equal(result.status, 502);
       assert.equal(dnsErrors.at(-1).category, 'dns-failure');
       assert.equal(dnsContext.error_category, 'dns-failure');

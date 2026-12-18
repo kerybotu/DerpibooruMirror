@@ -1,8 +1,8 @@
 {
   "name": "derpibooru-mirror-engine",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
-  "description": "Fixed-origin reverse proxy for Derpibooru with Anubis compatibility",
+  "description": "Self-hosted fixed-origin reverse proxy with browser-managed cookies and optional Anubis adapters",
   "license": "MIT",
   "bin": {
     "derpibooru-mirror": "src/server.mjs"
@@ -10,7 +10,7 @@
   "files": [
     "src/**/*.mjs",
     "config/config.example.json",
-    "docs/cookie-architecture-audit/*.md",
+    "docs/cookie-browser-storage.md",
     "README.md",
     "README_zh_CN.md",
     "README_zh_TW.md",
@@ -30,8 +30,7 @@
     "http-proxy": "1.18.1",
     "parse5": "7.3.0",
     "postcss": "8.5.32",
-    "postcss-value-parser": "4.2.0",
-    "tough-cookie": "6.0.0"
+    "postcss-value-parser": "4.2.0"
   },
   "devDependencies": {
     "ws": "8.23.4"

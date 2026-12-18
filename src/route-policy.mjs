@@ -1,6 +1,6 @@
 function normalizeOrigin(value) {
   const url = new URL(value);
-  if (!['http:', 'https:'].includes(url.protocol) || url.pathname !== '/' || url.search || url.hash) {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw new Error(`Origin must be an HTTP(S) origin: ${value}`);
   }
   return url.origin;
@@ -12,9 +12,10 @@ export class RoutePolicy {
   constructor(routes) {
     if (!routes || typeof routes !== 'object') throw new TypeError('routes are required');
     this.#routes = new Map();
+    const cookieHosts = new Set();
     for (const [name, route] of Object.entries(routes)) {
       if (!route?.target || !route?.publicOrigin) throw new Error(`Route ${name} requires target and publicOrigin`);
-      const target = new URL(route.target);
+      const target = new URL(normalizeOrigin(route.target));
       if (!['http:', 'https:'].includes(target.protocol)) throw new Error(`Unsupported target protocol for ${name}`);
       const publicOrigin = normalizeOrigin(route.publicOrigin);
       const upstreamHost = route.upstreamHost == null ? null : String(route.upstreamHost);
@@ -33,10 +34,24 @@ export class RoutePolicy {
           upstreamOrigin,
         });
       }
+      const cookies = {};
+      for (const key of ['allow', 'csrf']) {
+        const names = route.cookies?.[key] ?? [];
+        if (!Array.isArray(names) || names.some(value => typeof value !== 'string' || !/^[!#$%&'*+.^_|~0-9A-Za-z-]+$/.test(value))) {
+          throw new TypeError(`Route ${name} cookies.${key} must contain exact names`);
+        }
+        cookies[key] = Object.freeze([...new Set(names)]);
+      }
+      if (anubisBridge || cookies.allow.length || cookies.csrf.length) {
+        const browserHost = new URL(publicOrigin).hostname;
+        if (cookieHosts.has(browserHost)) throw new Error('Cookie-enabled routes require distinct browser hostnames');
+        cookieHosts.add(browserHost);
+      }
       this.#routes.set(name, Object.freeze({
         name,
         target: target.origin,
         upstreamHost,
+        cookies: Object.freeze(cookies),
         publicOrigin,
         rewrite: route.rewrite || null,
         preservePaths: Array.isArray(route.preservePaths) ? [...route.preservePaths] : [],

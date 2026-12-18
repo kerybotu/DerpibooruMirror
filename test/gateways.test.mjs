@@ -24,7 +24,7 @@ test('ClientGateway and UpstreamGateway keep separate origins and status context
   const clientGateway = new ClientGateway({
     upstreamGateway,
     publicOrigin: 'http://mirror.test',
-    route: { name: 'derpi', target: `http://127.0.0.1:${upstreamPort}`, preservePaths: ['/.within.website/'], passthroughPaths: ['/.within.website/'] },
+    route: { name: 'derpi', target: `http://127.0.0.1:${upstreamPort}`, cookies: { allow: ['anubis_test'] }, preservePaths: ['/.within.website/'], passthroughPaths: ['/.within.website/'] },
   });
   let lastContext;
   const client = http.createServer(async (req, res) => { const result = await clientGateway.handle(req, res); lastContext = result.context; });
@@ -169,9 +169,7 @@ test('client response close is retained as an abort and is not normal completion
 
 test('WebSocket cookie retrieval failure is captured in RequestContext', async () => {
   const engine = new ProxyEngine({ sessionManager: {
-    getOrCreate: () => ({ session: {}, isNew: false }),
-    getUpstreamCookie: async () => { throw new Error('cookie=secret-token'); },
-    browserCookiesForPassthrough: () => '',
+    getOrCreate: () => { throw new Error('cookie=secret-token'); },
   } });
   const context = createRequestContext({ headers: { host: 'mirror.test' }, url: '/ws' }, { publicOrigin: 'http://mirror.test', upstreamOrigin: 'http://upstream.test' });
   const socket = { destroyed: false, once() { return this; }, destroy() { this.destroyed = true; } };

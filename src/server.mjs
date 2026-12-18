@@ -7,9 +7,10 @@ import { ClientGateway, UpstreamGateway, ProxyEngine, SessionManager, RoutePolic
 
 const DEFAULTS = Object.freeze({
   server: { host: '127.0.0.1', port: 3000, secure: false },
-  upstream: { origin: 'https://derpibooru.org', host: 'derpibooru.org', timeout_ms: 30000, tls_verify: true },
+  upstream: { origin: null, host: null, timeout_ms: 30000, tls_verify: true },
   client: { origin: 'http://127.0.0.1:3000' },
-  anubis: { enabled: true, supported_version: '1.27.0', cookie_prefix: 'techaro.lol-anubis' },
+  cookies: { allow: [], csrf: [] },
+  anubis: { enabled: false, supported_version: '1.27.0', cookie_prefix: 'techaro.lol-anubis' },
 });
 
 function mergeConfig(input = {}) {
@@ -17,11 +18,9 @@ function mergeConfig(input = {}) {
     server: { ...DEFAULTS.server, ...(input.server || {}) },
     upstream: { ...DEFAULTS.upstream, ...(input.upstream || {}) },
     client: { ...DEFAULTS.client, ...(input.client || {}) },
+    cookies: { ...DEFAULTS.cookies, ...(input.cookies || {}) },
     anubis: { ...DEFAULTS.anubis, ...(input.anubis || {}) },
   };
-  if (config.upstream.origin !== 'https://derpibooru.org' && !process.env.ALLOW_CUSTOM_UPSTREAM) {
-    throw new Error('Custom upstream requires ALLOW_CUSTOM_UPSTREAM=1');
-  }
   if (config.upstream.tls_verify !== true) throw new Error('upstream.tls_verify must remain true');
   if (!Number.isInteger(config.server.port) || config.server.port < 1 || config.server.port > 65535) throw new Error('Invalid server.port');
   return config;
@@ -33,13 +32,27 @@ export function loadConfig(path = process.env.MIRROR_CONFIG || null) {
 }
 
 export function createServer(config = loadConfig()) {
-  const route = new RoutePolicy({ derpibooru: {
-    name: 'derpibooru', target: config.upstream.origin, upstreamHost: config.upstream.host,
-    publicOrigin: config.client.origin, preservePaths: ['/.within.website/', '/cdn-cgi/challenge-platform/'],
+  if (config.upstream.tls_verify !== true) throw new Error('upstream.tls_verify must remain true');
+  if (config.upstream.origin == null || config.upstream.origin === '') {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('UPSTREAM_NOT_CONFIGURED');
+    });
+    return { server, engine: null, route: null, config };
+  }
+  const route = new RoutePolicy({ upstream: {
+    name: 'upstream', target: config.upstream.origin, upstreamHost: config.upstream.host,
+    cookies: config.cookies, publicOrigin: config.client.origin, preservePaths: ['/.within.website/', '/cdn-cgi/challenge-platform/'],
     passthroughPaths: ['/.within.website/', '/cdn-cgi/challenge-platform/'],
-    anubisBridge: config.anubis.enabled ? { enabled: true, supportedVersion: config.anubis.supported_version, cookiePrefix: config.anubis.cookie_prefix } : null,
-  } }).get('derpibooru');
-  const engine = new ProxyEngine({ sessionManager: new SessionManager({ secure: config.client.origin.startsWith('https:') }), timeoutMs: config.upstream.timeout_ms, proxyTimeoutMs: config.upstream.timeout_ms });
+    anubisBridge: config.anubis.enabled ? { enabled: true, supportedVersion: config.anubis.supported_version,
+      cookiePrefix: config.anubis.cookie_prefix, upstreamOrigin: config.upstream.logical_origin } : null,
+  } }).get('upstream');
+  const rawProof = process.env.MIRROR_COOKIE_PROOF_KEY;
+  if (rawProof && !/^[0-9a-f]{64}$/i.test(rawProof)) throw new Error('MIRROR_COOKIE_PROOF_KEY requires 64 hexadecimal characters');
+  const engine = new ProxyEngine({ cookieProofKey: rawProof ? Buffer.from(rawProof, 'hex') : null, sessionManager: new SessionManager({ secure: config.client.origin.startsWith('https:') }), timeoutMs: config.upstream.timeout_ms, proxyTimeoutMs: config.upstream.timeout_ms });
+  engine.on('cookie-policy', event => {
+    if (event.reasons && Object.keys(event.reasons).length) process.stderr.write(JSON.stringify(event) + '\n');
+  });
   const gateway = new ClientGateway({ upstreamGateway: new UpstreamGateway({ engine }), publicOrigin: config.client.origin, route });
   const handler = async (req, res) => {
     if (req.headers.host !== new URL(config.client.origin).host) { res.writeHead(421); res.end(); return; }
@@ -47,11 +60,15 @@ export function createServer(config = loadConfig()) {
     try { await gateway.handle(req, res); } catch { if (!res.headersSent) { res.writeHead(502, { 'cache-control': 'no-store' }); res.end('Proxy unavailable'); } }
   };
   const server = config.server.secure ? https.createServer({ key: fs.readFileSync(config.server.key), cert: fs.readFileSync(config.server.cert) }, handler) : http.createServer(handler);
+  server.on('upgrade', (req, socket, head) => {
+    if (req.headers.host !== new URL(config.client.origin).host) { socket.destroy(); return; }
+    gateway.upgrade(req, socket, head);
+  });
   return { server, engine, route, config };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const app = createServer();
-  process.stdout.write('Privacy notice: ordinary upstream cookies are held only in per-session, per-origin memory for forwarding (never persisted to disk); Anubis cookie values are primarily browser-managed. Cookie values, authentication credentials, tokens, authorization headers, and other sensitive credentials are not written to diagnostics or console output. See README.md.\n');
+  process.stdout.write('Allowed upstream cookies are browser-managed; the proxy does not persist or log credentials.\n');
   app.server.listen(app.config.server.port, app.config.server.host, () => process.stdout.write(`Derpibooru proxy listening on ${app.config.client.origin}\n`));
 }

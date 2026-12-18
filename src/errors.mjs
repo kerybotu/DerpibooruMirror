@@ -31,5 +31,6 @@ export function errorResponse(res, classification, requestId) {
     'cache-control': 'no-store',
     'x-request-id': requestId,
   });
-  res.end(JSON.stringify({ error: classification.category, requestId }));
+  res.end(JSON.stringify({ error: classification.category, requestId,
+    ...(classification.hint ? { code: classification.code, hint: classification.hint } : {}) }));
 }

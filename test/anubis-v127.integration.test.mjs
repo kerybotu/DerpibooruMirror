@@ -86,8 +86,8 @@ test('v127 real ProxyEngine maps fixed logical origin and fixture 302 without cl
   assert.equal(upstream.params.get('result'), 'a'.repeat(64));
   assert.equal(upstream.host, 'source.test');
   assert.equal(upstream.cookie, f.testCookie);
-  const s = f.manager.getOrCreate(f.sid).session;
-  assert.equal(await f.manager.getUpstreamCookie(s, `http://127.0.0.1:${f.upPort}/`), '');
+  await request(f.port, '/ordinary', f.sid);
+  assert.equal(f.observed.at(-1).cookie, '', 'proxy cannot recover cookie value from session');
   const stranger = await request(f.port, '/ordinary', f.testCookie);
   assert.equal(stranger.status, 200);
   assert.equal(f.observed.at(-1).cookie, '');

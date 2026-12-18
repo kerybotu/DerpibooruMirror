@@ -1,13 +1,13 @@
 {
-  "privacy_notice": "During an active session, ordinary upstream cookies are held only in a per-session, per-origin in-memory CookieJar for forwarding and are never persisted to disk. Anubis cookie values are primarily browser-managed; the proxy retains only the names/attribute summaries needed for routing and diagnostics. No cookie value, authentication credential, token, authorization header, or other sensitive credential is written to disk, application diagnostics, or console output. Apart from session-scoped memory required for forwarding, this proxy does not retain or collect that data. The proxy operator is responsible for host and infrastructure log security; Derpibooru policy covers data processed by Derpibooru.",
+  "privacy_notice": "Allowed upstream cookies are held by the browser. The proxy retains only internal session and protocol metadata and does not persist or log credential values.",
   "server": {
     "host": "127.0.0.1",
     "port": 3000,
     "secure": false
   },
   "upstream": {
-    "origin": "https://derpibooru.org",
-    "host": "derpibooru.org",
+    "origin": null,
+    "host": null,
     "timeout_ms": 30000,
     "tls_verify": true
   },
@@ -15,8 +15,12 @@
     "origin": "http://127.0.0.1:3000"
   },
   "anubis": {
-    "enabled": true,
+    "enabled": false,
     "supported_version": "1.27.0",
     "cookie_prefix": "techaro.lol-anubis"
+  },
+  "cookies": {
+    "allow": [],
+    "csrf": []
   }
 }

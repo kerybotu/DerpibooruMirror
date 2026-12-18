@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2] - 2026-12-19
+
+- Store explicitly allowed upstream cookies in the browser; remove the server-side cookie jar.
+- Keep proxy sessions and short-lived Anubis flow metadata separate from application cookies.
+- Require explicit fixed upstream configuration; no upstream is selected by default.
+- Unify fixed-origin request headers and preserve same-origin redirect behavior.
+
+
 ## [0.1.1] - 2026-12-19
 
 - Added the [Cookie architecture audit](docs/cookie-architecture-audit/CURRENT_ARCHITECTURE.md), covering browser and server storage, Anubis, and migration risks.

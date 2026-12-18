@@ -1,3 +1,4 @@
+import { selectRequestCookies } from '../src/cookie-policy.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as api from '../src/index.mjs';
@@ -134,14 +135,16 @@ test('v127 requires settings suffix and preserves cookie attributes and deletion
   assert.equal(bridge('1.28.2').processSetCookie('techaro.lol-anubis-auth=opaque-fixture', s).kind, 'anubis');
 });
 
-test('v127 cookie registration is session-local and browser cookies are not moved into ordinary jar', async () => {
+test('v127 cookie registration is session-local and stores no values', async () => {
   const b = bridge();
   const manager = new api.SessionManager({ secure: false });
   const first = manager.getOrCreate().session;
   const second = manager.getOrCreate().session;
   const cookie = 'techaro.lol-anubis-auth-abcdef12=opaque-fixture';
+  first.anubisVersion = '1.27.0';
   b.processSetCookie(`${cookie}; Domain=source.test; Path=/`, first);
-  assert.equal(await manager.getUpstreamCookieWithBrowserCookies(first, `${U}/`, cookie), cookie);
-  assert.equal(await manager.getUpstreamCookieWithBrowserCookies(second, `${U}/`, cookie), '');
-  assert.equal(await manager.getUpstreamCookie(first, `${U}/`), '');
+  const route = { anubisBridge: { supportedVersion: '1.27.0' } };
+  assert.equal(selectRequestCookies(cookie, route, first, 'mirror_sid', b).cookie, cookie);
+  assert.equal(selectRequestCookies(cookie, route, second, 'mirror_sid', b).cookie, '');
+  assert.equal(selectRequestCookies('', route, first, 'mirror_sid', b).cookie, '');
 });

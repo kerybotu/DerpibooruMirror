@@ -1,3 +1,4 @@
+import { createAuthProof, mapResponseCookies, proofForAuthResponse, selectRequestCookies } from './cookie-policy.mjs';
 import httpProxy from 'http-proxy';
 import { EventEmitter } from 'node:events';
 import { createRequestId } from './request-id.mjs';
@@ -29,6 +30,42 @@ function copyHeaders(headers) {
 
 function matchesPath(reqUrl, paths) {
   return paths.some((prefix) => typeof prefix === 'string' && reqUrl.startsWith(prefix));
+}
+
+function mapUpstreamRequestHeaders(req, route) {
+  const target = new URL(route.anubisBridge?.upstreamOrigin || route.target);
+  const upstream = route.upstreamHost ? new URL(`${target.protocol}//${route.upstreamHost}`) : target;
+  const clientOrigin = route.publicOrigin ? new URL(route.publicOrigin).origin : null;
+  const mapped = { host: upstream.host };
+
+  // http-proxy copies incoming headers before applying these overrides.
+  for (const name of Object.keys(req.headers)) {
+    if (name === 'forwarded' || name.startsWith('x-forwarded-')) delete req.headers[name];
+  }
+  if (!clientOrigin || (req.headers.origin !== undefined && req.headers.origin !== clientOrigin)) return mapped;
+  const upstreamOrigin = upstream.origin;
+  if (req.headers.origin === clientOrigin) mapped.origin = upstreamOrigin;
+  const referer = req.headers.referer;
+  if (typeof referer === 'string' && !/[\s\\]/.test(referer)) {
+    const url = URL.parse(referer);
+    const parts = /^(https?:\/\/[^/?#]+)([^#]*)/i.exec(referer);
+    if (url?.origin === clientOrigin && parts && !parts[1].includes('@')) {
+      const pathAndQuery = parts[2];
+      mapped.referer = upstreamOrigin + (pathAndQuery.startsWith('/') ? pathAndQuery : '/' + pathAndQuery);
+    }
+  }
+  return mapped;
+}
+
+function mapFixedUpstreamRedirect(location, statusCode, route) {
+  if (![301, 302, 303, 307, 308].includes(statusCode) || !route.publicOrigin ||
+      typeof location !== 'string' || !/^(?:https?:)?\/\/[^/\\?#]/i.test(location) ||
+      /[\s\\]/.test(location)) return location;
+  const upstream = new URL(route.anubisBridge?.upstreamOrigin || route.target);
+  const target = URL.parse(location, upstream);
+  const authority = /^(?:https?:)?\/\/([^/?#]+)/i.exec(location)?.[1];
+  if (target?.origin !== upstream.origin || !authority || authority.includes('@')) return location;
+  return new URL(route.publicOrigin).origin + target.href.slice(target.origin.length);
 }
 
 function observeWebSocketCloseFrame(socket, onClose) {
@@ -92,18 +129,25 @@ export class ProxyEngine extends EventEmitter {
   #bridges = new WeakMap();
   #maxRewriteBytes;
   #proxyOptions;
+  #cookieProofKey;
+  #challengeTtlMs;
 
-  constructor({ sessionManager, urlRewriter = null, maxRewriteBytes = 2 * 1024 * 1024, proxyTimeoutMs = 15_000, timeoutMs = 15_000, upstreamTls = {} } = {}) {
+  constructor({ sessionManager, urlRewriter = null, maxRewriteBytes = 2 * 1024 * 1024, proxyTimeoutMs = 15_000, timeoutMs = 15_000, upstreamTls = {}, cookieProofKey = null, challengeTtlMs = 300_000 } = {}) {
     super();
     if (!sessionManager) throw new TypeError('sessionManager is required');
     this.#sessions = sessionManager;
+    if (cookieProofKey !== null && (!Buffer.isBuffer(cookieProofKey) || cookieProofKey.length < 32)) {
+      throw new TypeError('cookieProofKey requires at least 32 bytes');
+    }
+    this.#cookieProofKey = cookieProofKey ? Buffer.from(cookieProofKey) : null;
+    if (!Number.isSafeInteger(challengeTtlMs) || challengeTtlMs <= 0 || challengeTtlMs > 300_000) throw new TypeError('Invalid challenge TTL');
+    this.#challengeTtlMs = challengeTtlMs;
     this.#rewriter = urlRewriter;
     this.#maxRewriteBytes = maxRewriteBytes;
     if (upstreamTls.secure === false) throw new Error('upstream TLS verification cannot be disabled');
     const { ca, cert, key, pfx, passphrase } = upstreamTls;
     this.#proxyOptions = { proxyTimeout: proxyTimeoutMs, timeout: timeoutMs, secure: true, ca, cert, key, pfx, passphrase };
     this.#proxy = httpProxy.createProxyServer({
-      changeOrigin: true,
       secure: true,
       selfHandleResponse: true,
       xfwd: false,
@@ -114,10 +158,6 @@ export class ProxyEngine extends EventEmitter {
       if (context.timeoutTimer) clearTimeout(context.timeoutTimer);
       this.#handleProxyResponse(proxyRes, req, res, context).catch((error) => this.#handleError(error, req, res, context));
     });
-    this.#proxy.on('proxyReq', (proxyReq, req) => {
-      const context = this.#requestContexts.get(req);
-      if (context?.route.upstreamHost) proxyReq.setHeader('host', context.route.upstreamHost);
-    });
     this.#proxy.on('error', (error, req, res) => {
       const context = this.#requestContexts.get(req) || { requestId: createRequestId() };
       this.#handleError(error, req, res, context);
@@ -125,8 +165,17 @@ export class ProxyEngine extends EventEmitter {
     this.#proxy.on('proxyReqWs', (proxyReq, req) => {
       const context = this.#requestContexts.get(req);
       if (!context?.websocket) return;
-      if (context.route.upstreamHost) proxyReq.setHeader('host', context.route.upstreamHost);
+      const filterHandshakeCookies = proxyRes => {
+        try {
+          const { cookies } = mapResponseCookies(proxyRes.headers['set-cookie'], context.route,
+            context.session, this.#sessions.cookieName, context.bridge);
+          if (cookies.length) proxyRes.headers['set-cookie'] = cookies;
+          else delete proxyRes.headers['set-cookie'];
+        } catch { delete proxyRes.headers['set-cookie']; }
+      };
+      proxyReq.prependOnceListener('response', filterHandshakeCookies);
       proxyReq.once('upgrade', (_proxyRes, proxySocket) => {
+        filterHandshakeCookies(_proxyRes);
         context.opened = true;
         observeWebSocketCloseFrame(proxySocket, ({ closeCode, closeReason }) => {
           if (closeCode === 1000 || closeCode === 1001) {
@@ -195,7 +244,10 @@ export class ProxyEngine extends EventEmitter {
   }
 
   #rejectAnubisBridge(res, requestContext, requestId, error, stage = 'anubis-adaptation') {
-    const classification = { category: 'anubis-bridge-rejected', statusCode: 502, code: 'ANUBIS_BRIDGE_REJECTED' };
+    const stale = error?.code === 'ANUBIS_CHALLENGE_STALE';
+    const classification = { category: 'anubis-bridge-rejected', statusCode: 502,
+      code: stale ? 'ANUBIS_CHALLENGE_STALE' : 'ANUBIS_BRIDGE_REJECTED',
+      ...(stale ? { hint: 'Reload the protected page to obtain a new challenge.' } : {}) };
     recordError(requestContext, { ...classification, stage, message: error?.message || 'Anubis compatibility adaptation rejected' });
     this.emit('error-classified', { requestId, flowId: requestContext?.flow_id || null, ...classification });
     errorResponse(res, classification, requestId);
@@ -213,9 +265,9 @@ export class ProxyEngine extends EventEmitter {
       return { requestId, session: null, isNew: false };
     }
     const passthrough = matchesPath(req.url, route.passthroughPaths || []);
-    let session; let isNew; let cookie;
+    let session; let isNew; let cookie; let restored;
     try {
-      ({ session, isNew } = this.#sessions.getOrCreate(req.headers.cookie));
+      ({ session, isNew } = this.#sessions.getOrCreate(req.headers.cookie, route));
     } catch (error) {
       const classification = { category: 'session-cookie-failure', statusCode: 502, code: 'SESSION_COOKIE_FAILURE' };
       recordError(requestContext, { ...classification, stage: 'cookie-session', message: error?.message || classification.category });
@@ -224,7 +276,12 @@ export class ProxyEngine extends EventEmitter {
       return { requestId, session: null, isNew: false };
     }
     if (bridge) {
-      try { outgoingUrl = bridge.mapClientRequest(req.url, session, req.method); }
+      try {
+        if (bridge.isPassChallengeRequest(req.url) && Date.now() >= session.challengeExpiresAt) {
+          throw Object.assign(new Error('Anubis challenge expired or session was lost'), { code: 'ANUBIS_CHALLENGE_STALE' });
+        }
+        outgoingUrl = bridge.mapClientRequest(req.url, session, req.method);
+      }
       catch (error) {
         this.#rejectAnubisBridge(res, requestContext, requestId, error, 'anubis-request-adaptation');
         return { requestId, session, isNew };
@@ -241,11 +298,11 @@ export class ProxyEngine extends EventEmitter {
       }
     }
     try {
-      cookie = bridge
-        ? await this.#sessions.getUpstreamCookieWithBrowserCookies(session, new URL(outgoingUrl, route.target).href, req.headers.cookie)
-        : passthrough
-          ? this.#sessions.browserCookiesForPassthrough(req.headers.cookie)
-          : await this.#sessions.getUpstreamCookie(session, new URL(outgoingUrl, route.target).href);
+      const selected = selectRequestCookies(req.headers.cookie, route, session, this.#sessions.cookieName, bridge, this.#cookieProofKey, req.url);
+      cookie = selected.cookie;
+      restored = selected.restored;
+      if (requestContext) requestContext.cookie_request_summary = selected.counts;
+      this.emit('cookie-policy', { requestId, direction: 'request', counts: selected.counts });
     } catch (error) {
       const classification = { category: 'session-cookie-failure', statusCode: 502, code: 'SESSION_COOKIE_FAILURE' };
       recordError(requestContext, { ...classification, stage: 'cookie-session', message: error?.message || classification.category });
@@ -255,7 +312,7 @@ export class ProxyEngine extends EventEmitter {
     }
     const upstreamUrl = new URL(outgoingUrl, route.target).href;
     const preserve = passthrough || matchesPath(req.url, route.preservePaths || []);
-    const context = { requestId, route, routeName, session, isNew, passthrough, preserve, bridge, passChallenge: Boolean(bridge?.isPassChallengeRequest(req.url)), clientUrl: req.url, upstreamUrl, startedAt: Date.now(), clientAborted: false, clientAbortReported: false, timedOut: false, requestContext };
+    const context = { requestId, route, routeName, session, isNew, restored, passthrough, preserve, bridge, passChallenge: Boolean(bridge?.isPassChallengeRequest(req.url)), clientUrl: req.url, upstreamUrl, startedAt: Date.now(), clientAborted: false, clientAbortReported: false, timedOut: false, requestContext, requestBodyBytes: 0, requestBodyComplete: false, requestBodyError: null };
     transitionResponseStage(requestContext, 'upstream-request');
     this.#requestContexts.set(req, context);
     req.once('aborted', () => {
@@ -266,6 +323,10 @@ export class ProxyEngine extends EventEmitter {
         this.emit('error-classified', { requestId, category: 'client-aborted', statusCode: null, code: 'CLIENT_ABORTED' });
       }
     });
+    // Observe upload completion without consuming the IncomingMessage; http-proxy still owns the pipe.
+    req.on('data', (chunk) => { context.requestBodyBytes += Buffer.byteLength(chunk); });
+    req.once('end', () => { context.requestBodyComplete = true; this.emit('request-body', { requestId, flowId: requestContext?.flow_id || null, method: req.method, bodyBytes: context.requestBodyBytes, complete: true }); });
+    req.once('error', (error) => { context.requestBodyError = error?.code || 'REQUEST_BODY_ERROR'; });
     res.once('close', () => {
       if (res.writableEnded || context.requestContext?.error_category) return;
       context.clientAborted = true;
@@ -275,7 +336,7 @@ export class ProxyEngine extends EventEmitter {
         this.emit('error-classified', { requestId, category: 'client-aborted', statusCode: null, code: 'CLIENT_ABORTED' });
       }
     });
-    this.emit('request', { requestId, flowId: requestContext?.flow_id || null, anubisVersion: requestContext?.anubis_version || null, method: req.method, route: routeName, path: sanitizePath(req.url), upstreamHost: new URL(route.target).host });
+    this.emit('request', { requestId, flowId: requestContext?.flow_id || null, anubisVersion: requestContext?.anubis_version || null, method: req.method, route: routeName, path: sanitizePath(req.url), upstreamHost: new URL(route.target).host, contentType: req.headers['content-type'] || null, contentLength: req.headers['content-length'] || null });
     const timeoutTimer = setTimeout(() => { context.timedOut = true; }, Math.max(1, this.#proxyOptions.proxyTimeout - 10));
     try {
       const clientUrl = req.url;
@@ -285,7 +346,7 @@ export class ProxyEngine extends EventEmitter {
           ...this.#proxyOptions,
           target: route.target,
           headers: {
-            ...(route.upstreamHost ? { host: route.upstreamHost } : {}),
+            ...mapUpstreamRequestHeaders(req, route),
             cookie,
             ...(bridge && /(?:^|,)\s*text\/html\b/i.test(req.headers.accept || '') ? { 'accept-encoding': 'identity' } : {}),
           },
@@ -304,7 +365,6 @@ export class ProxyEngine extends EventEmitter {
   handleUpgrade(req, socket, head, { route, routeName = route?.name, requestContext = null } = {}) {
     if (!route?.target) throw new TypeError('a validated route is required');
     const requestId = requestContext?.request_id || createRequestId();
-    const passthrough = matchesPath(req.url, route.passthroughPaths || []);
     const upstreamUrl = new URL(req.url, route.target).href;
     const wsContext = { requestId, route, routeName, startedAt: Date.now(), requestContext, websocket: true, clientAborted: false };
     this.#requestContexts.set(req, wsContext);
@@ -314,16 +374,16 @@ export class ProxyEngine extends EventEmitter {
     });
     let cookiePromise;
     try {
-      const { session } = this.#sessions.getOrCreate(req.headers.cookie);
-      cookiePromise = passthrough
-        ? Promise.resolve(this.#sessions.browserCookiesForPassthrough(req.headers.cookie))
-        : this.#sessions.getUpstreamCookie(session, upstreamUrl);
+      const { session } = this.#sessions.getOrCreate(req.headers.cookie, route);
+      const bridge = this.#bridgeFor(route, requestContext);
+      Object.assign(wsContext, { session, bridge });
+      cookiePromise = Promise.resolve(selectRequestCookies(req.headers.cookie, route, session, this.#sessions.cookieName, bridge, this.#cookieProofKey, req.url).cookie);
     } catch (error) {
       cookiePromise = Promise.reject(error);
     }
     cookiePromise.then((cookie) => {
       if (socket.destroyed) return;
-      this.#proxy.ws(req, socket, head, { ...this.#proxyOptions, target: route.target, headers: { ...(route.upstreamHost ? { host: route.upstreamHost } : {}), cookie } });
+      this.#proxy.ws(req, socket, head, { ...this.#proxyOptions, target: route.target, headers: { ...mapUpstreamRequestHeaders(req, route), cookie } });
     }).catch((error) => {
       const classification = { category: 'websocket-cookie-failure', statusCode: null, code: 'WEBSOCKET_COOKIE_FAILURE' };
       recordError(requestContext, { ...classification, stage: 'websocket-cookie', message: error?.message || classification.category });
@@ -378,43 +438,40 @@ export class ProxyEngine extends EventEmitter {
       }
     }
 
-    if (context.bridge && Array.isArray(headers['set-cookie'])) {
-      const browserCookies = [];
-      const applicationCookies = [];
-      try {
-        for (const value of headers['set-cookie']) {
-          const result = context.bridge.processSetCookie(value, context.session);
-          if (result.kind === 'anubis') {
-            browserCookies.push(result.cookie);
-            context.requestContext?.cookie_processing_summary.anubisCookies.push({ name: result.cookieNames[0], attributes: result.attributeSummary });
-          }
-          else applicationCookies.push(value);
-        }
-      } catch (error) {
-        proxyRes.resume();
-        this.#rejectAnubisBridge(res, context.requestContext, context.requestId, error, 'anubis-cookie-adaptation');
-        return;
-      }
-      const summary = await this.#sessions.receiveSetCookies(context.session, context.upstreamUrl, applicationCookies);
-      if (context.requestContext) Object.assign(context.requestContext.cookie_processing_summary, {
-        received: headers['set-cookie'].length,
-        stored: summary.stored,
-        rejected: summary.rejected,
-        forwarded: browserCookies.length > 0,
-      });
-      if (browserCookies.length) this.emit('anubis-cookie-summary', { requestId: context.requestId, flowId: context.requestContext?.flow_id || null, cookies: context.requestContext?.cookie_processing_summary.anubisCookies || [] });
-      if (browserCookies.length) headers['set-cookie'] = browserCookies;
-      else delete headers['set-cookie'];
-    } else if (!context.passthrough) {
-      const summary = await this.#sessions.receiveSetCookies(context.session, context.upstreamUrl, headers['set-cookie']);
+    try {
+      const { cookies, summary } = mapResponseCookies(headers['set-cookie'], context.route, context.session,
+        this.#sessions.cookieName, context.bridge);
       if (context.requestContext) Object.assign(context.requestContext.cookie_processing_summary, summary);
-      delete headers['set-cookie'];
-    } else if (context.requestContext) {
-      context.requestContext.cookie_processing_summary.received = Array.isArray(headers['set-cookie']) ? headers['set-cookie'].length : 0;
-      context.requestContext.cookie_processing_summary.forwarded = context.requestContext.cookie_processing_summary.received > 0;
+      if (context.isNew && !context.passthrough) {
+        for (const item of context.restored) {
+          const proof = createAuthProof(item, context.route, context.session.id, this.#cookieProofKey);
+          if (proof) cookies.push(proof);
+        }
+      }
+      if (context.passChallenge && proxyRes.statusCode === 302) {
+        context.session.challengeExpiresAt = 0;
+        for (const field of [...cookies]) {
+          const proof = proofForAuthResponse(field, context.route, context.session.id, this.#cookieProofKey);
+          if (proof) cookies.push(proof);
+        }
+      }
+      if (cookies.length) headers['set-cookie'] = cookies;
+      else delete headers['set-cookie'];
+      if (summary.received) this.emit('cookie-policy', { requestId: context.requestId, direction: 'response',
+        counts: { received: summary.received, forwarded: cookies.length, rejected: summary.rejected, domainMapped: summary.domainMapped },
+        reasons: summary.reasons });
+      if (summary.anubisCookies.length) this.emit('anubis-cookie-summary', { requestId: context.requestId,
+        flowId: context.requestContext?.flow_id || null, cookies: summary.anubisCookies });
+    } catch (error) {
+      proxyRes.resume();
+      this.#rejectAnubisBridge(res, context.requestContext, context.requestId, error, 'anubis-cookie-adaptation');
+      return;
     }
     if (context.isNew && !context.passthrough) headers['set-cookie'] = [...(headers['set-cookie'] || []), this.#sessions.browserCookie(context.session)];
 
+    if (headers.location && !context.preserve && !context.passChallenge) {
+      headers.location = mapFixedUpstreamRedirect(headers.location, proxyRes.statusCode, context.route);
+    }
     if (headers.location && this.#rewriter && !context.preserve) {
       headers.location = this.#rewriter.rewriteLocation(headers.location, context.upstreamUrl);
     }
@@ -443,6 +500,8 @@ export class ProxyEngine extends EventEmitter {
     if (inspectChallenge) {
       const detection = context.bridge.observeChallengeHtml(context.session, headers['content-type'], body.buffer.toString('utf8'));
       if (detection.recognized) {
+        context.session.anubisVersionObserved = true;
+        context.session.challengeExpiresAt = detection.supported ? Date.now() + this.#challengeTtlMs : 0;
         if (context.requestContext) {
           context.requestContext.anubis_version = detection.version;
           context.requestContext.anubis_version_supported = detection.supported;

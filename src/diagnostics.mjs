@@ -15,7 +15,7 @@ export function createDiagnosticLogger(write = (line) => process.stderr.write(`$
   const emit = (event) => write(JSON.stringify(event));
   return {
     request(event) {
-      emit({ type: 'request', requestId: event.requestId, flowId: event.flowId || null, anubisVersion: event.anubisVersion || null, method: event.method, route: event.route, upstreamHost: event.upstreamHost, path: sanitizePath(event.path || '/') });
+      emit({ type: 'request', requestId: event.requestId, flowId: event.flowId || null, anubisVersion: event.anubisVersion || null, method: event.method, route: event.route, upstreamHost: event.upstreamHost, path: sanitizePath(event.path || '/'), contentType: event.contentType || null, bodyBytes: Number.isInteger(event.bodyBytes) ? event.bodyBytes : null });
     },
     response(event) {
       emit({ type: 'client-response', requestId: event.requestId, flowId: event.flowId || null, status: event.clientStatus, elapsedMs: event.elapsedMs });
