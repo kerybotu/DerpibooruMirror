@@ -82,3 +82,5 @@ Tests cover fixed-origin routing, Anubis 1.27.0/1.28.2 contracts, Cookie and ses
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+[Cookie architecture audit (Chinese)](docs/cookie-architecture-audit/CURRENT_ARCHITECTURE.md)

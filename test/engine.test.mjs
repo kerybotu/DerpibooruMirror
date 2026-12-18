@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import dns from 'node:dns';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ProxyEngine, SessionManager, RoutePolicy, UrlRewriter, ClientGateway, UpstreamGateway } from '../src/index.mjs';
 
@@ -173,7 +174,14 @@ test('proxy engine HTTP, cookies, redirects, streams, Range, WebSocket and diagn
     assert.equal(disconnected.status, 502);
     assert.ok(errors.length >= 2);
   });
-  await t.test('DNS failure is classified as 502 without opening an arbitrary upstream', async () => {
+  await t.test('DNS failure is classified as 502 without opening an arbitrary upstream', async (dnsTest) => {
+    const lookup = dns.lookup;
+    let upstreamLookupCount = 0;
+    dnsTest.mock.method(dns, 'lookup', (hostname, ...args) => {
+      if (hostname !== 'does-not-exist.invalid') return lookup(hostname, ...args);
+      upstreamLookupCount++;
+      queueMicrotask(() => args.at(-1)(Object.assign(new Error('Synthetic NXDOMAIN'), { code: 'ENOTFOUND' })));
+    });
     const dnsSessions = new SessionManager({ secure: false });
     const dnsErrors = [];
     const dnsEngine = new ProxyEngine({ sessionManager: dnsSessions, proxyTimeoutMs: 250, timeoutMs: 250 });
@@ -185,6 +193,7 @@ test('proxy engine HTTP, cookies, redirects, streams, Range, WebSocket and diagn
     const dnsPort = await listen(dnsMirror);
     try {
       const result = await request(dnsPort, '/');
+      assert.equal(upstreamLookupCount, 1);
       assert.equal(result.status, 502);
       assert.equal(dnsErrors.at(-1).category, 'dns-failure');
       assert.equal(dnsContext.error_category, 'dns-failure');

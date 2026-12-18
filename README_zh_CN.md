@@ -65,3 +65,5 @@ MIRROR_CONFIG="$PWD/config.local.json" npm start
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
+
+[Cookie 架构审计](docs/cookie-architecture-audit/CURRENT_ARCHITECTURE.md)
