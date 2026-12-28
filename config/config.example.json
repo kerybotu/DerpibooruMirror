@@ -14,6 +14,10 @@
   "client": {
     "origin": "http://127.0.0.1:3000"
   },
+  "derpibooru_backoff": {
+    "enabled": false,
+    "trusted_tunnel_peers": []
+  },
   "anubis": {
     "enabled": false,
     "supported_version": "1.27.0",

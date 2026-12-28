@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.3] - 2026-12-22
+
+- Add per-client Derpibooru API cooldown handling based on a trusted Cloudflare client address.
+- Show a live cooldown countdown and allow users to queue a manual continuation for when the upstream quiet period ends.
+- Keep challenged write requests from being replayed automatically.
+
 ## [0.1.2] - 2026-12-19
 
 - Store explicitly allowed upstream cookies in the browser; remove the server-side cookie jar.

@@ -131,8 +131,9 @@ export class ProxyEngine extends EventEmitter {
   #proxyOptions;
   #cookieProofKey;
   #challengeTtlMs;
+  #responsePolicy;
 
-  constructor({ sessionManager, urlRewriter = null, maxRewriteBytes = 2 * 1024 * 1024, proxyTimeoutMs = 15_000, timeoutMs = 15_000, upstreamTls = {}, cookieProofKey = null, challengeTtlMs = 300_000 } = {}) {
+  constructor({ sessionManager, urlRewriter = null, maxRewriteBytes = 2 * 1024 * 1024, proxyTimeoutMs = 15_000, timeoutMs = 15_000, upstreamTls = {}, cookieProofKey = null, challengeTtlMs = 300_000, responsePolicy = null } = {}) {
     super();
     if (!sessionManager) throw new TypeError('sessionManager is required');
     this.#sessions = sessionManager;
@@ -142,6 +143,7 @@ export class ProxyEngine extends EventEmitter {
     this.#cookieProofKey = cookieProofKey ? Buffer.from(cookieProofKey) : null;
     if (!Number.isSafeInteger(challengeTtlMs) || challengeTtlMs <= 0 || challengeTtlMs > 300_000) throw new TypeError('Invalid challenge TTL');
     this.#challengeTtlMs = challengeTtlMs;
+    this.#responsePolicy = responsePolicy;
     this.#rewriter = urlRewriter;
     this.#maxRewriteBytes = maxRewriteBytes;
     if (upstreamTls.secure === false) throw new Error('upstream TLS verification cannot be disabled');
@@ -421,6 +423,13 @@ export class ProxyEngine extends EventEmitter {
       contentType: contentType(headers['content-type']),
       headerNames: Object.keys(headers),
     });
+
+    if (this.#responsePolicy?.({ status: proxyRes.statusCode, contentType: contentType(headers['content-type']),
+      path: context.clientUrl || req.url, req, res })) {
+      proxyRes.on('error', () => {});
+      proxyRes.resume();
+      return;
+    }
 
     if (headers.location && context.bridge) {
       try {
